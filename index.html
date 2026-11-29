@@ -195,11 +195,20 @@
       <div class="video-toolbar">
         <div>
           <div class="section-label">Video sequence</div>
-          <div id="videoStatus" class="setting-help">Upload a video, evolve the first frame, accept it, then continue to the next frame.</div>
+          <div id="videoStatus" class="setting-help" role="status">Upload a video, evolve the first frame, accept it, then continue to the next frame.</div>
         </div>
         <div class="video-toolbar-actions">
+          <button id="videoLoadProjectButton" class="button" type="button">Load project</button>
+          <input id="videoProjectInput" class="hidden-input" type="file" accept=".json,.toon,application/json,text/plain">
           <button id="videoUploadButton" class="button" type="button">Upload video</button>
           <input id="videoInput" class="hidden-input" type="file" accept="video/*">
+        </div>
+      </div>
+      <div id="videoLoadPanel" class="video-load-panel" role="status" hidden>
+        <span class="video-load-spinner" aria-hidden="true"></span>
+        <div class="video-load-details">
+          <div id="videoLoadingText" class="video-load-text">Preparing video…</div>
+          <progress id="videoLoadingProgress" class="video-loading-progress" aria-label="Video loading progress"></progress>
         </div>
       </div>
       <div class="video-navigation" aria-label="Animation frame navigation">
@@ -227,11 +236,37 @@
         <button id="videoAcceptNextButton" class="button" type="button" disabled>Accept &amp; next frame</button>
         <button id="videoPreviousButton" class="button" type="button" disabled>Previous</button>
         <button id="videoNextButton" class="button" type="button" disabled>Next</button>
-        <button id="videoPlayButton" class="button" type="button" disabled>Play preview</button>
-        <button id="videoSaveButton" class="button ghost" type="button" disabled>Save project</button>
+        <button id="videoExportButton" class="button" type="button" disabled>Download WebM</button>
+        <button id="videoSaveButton" class="button ghost" type="button" disabled>Save JSON</button>
+        <button id="videoSaveToonButton" class="button ghost" type="button" disabled>Save TOON</button>
       </div>
-      <div id="videoProgress" class="setting-help" aria-live="polite">No frames accepted.</div>
+      <div class="video-progress">
+        <div class="video-progress-legend" aria-hidden="true">
+          <span><i class="video-progress-swatch accepted"></i> Evolved</span>
+          <span><i class="video-progress-swatch pending"></i> Not evolved</span>
+          <span><i class="video-progress-swatch current"></i> Current frame</span>
+          <span><i class="video-progress-swatch playback"></i> Playback position</span>
+        </div>
+        <div id="videoFrameProgressTrack" class="video-frame-progress-track">
+          <canvas id="videoFrameProgressBar" class="video-frame-progress" width="1000" height="14" role="img" aria-label="Video frame evolution progress"></canvas>
+          <span id="videoPlaybackMarker" class="video-playback-marker" aria-hidden="true"></span>
+        </div>
+        <div class="video-playback-controls">
+          <button id="videoPlaybackPreviousButton" class="button" type="button" aria-label="Previous preview frame" disabled>‹ Frame</button>
+          <button id="videoPlayButton" class="button" type="button" disabled>Play preview</button>
+          <button id="videoStopButton" class="button" type="button" disabled>Stop</button>
+          <button id="videoPlaybackNextButton" class="button" type="button" aria-label="Next preview frame" disabled>Frame ›</button>
+          <label for="videoPlaybackSlider">Preview position</label>
+          <input id="videoPlaybackSlider" class="video-playback-slider" type="range" min="1" max="1" value="1" aria-valuetext="Frame 1" disabled>
+        </div>
+        <div id="videoProgress" class="setting-help" aria-live="polite">No frames accepted.</div>
+      </div>
+      <div id="videoExportPanel" class="video-export-panel" role="status" hidden>
+        <div id="videoExportText" class="video-load-text">Preparing video export…</div>
+        <progress id="videoExportProgress" class="video-loading-progress" max="1" value="0" aria-label="Video export progress"></progress>
+      </div>
     </section>
+    <div id="videoControls" class="video-controls" aria-label="Video evolution settings" hidden></div>
 
     <footer><span>One genome · <span id="footerTriangleCount">128</span> shapes · alpha-blended polygons</span><span>Fitness and mutation run on the GPU; only periodic previews are read back.</span></footer>
   </main>

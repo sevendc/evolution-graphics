@@ -1,5 +1,11 @@
 import { mutationShader, evaluationShader, finalizeShader, rasterShader, guideShader } from "./gpu/shaders.js";
 import { downloadBlob, parseToonGenome, safeFilename, serializeJavaScriptGenome, serializeToonGenome } from "./genome.js";
+import {
+  decodeVideoProject,
+  encodeVideoProject,
+  parseVideoProjectToon,
+  serializeVideoProjectToon
+} from "./video-project.js";
 import { drawSourceCover, loadImageFile as loadTargetImage, loadVideoFile as loadTargetVideo, makeSampleArtwork } from "./media.js";
 import {
   AUTO_FOCUS_DURATION,
@@ -34,6 +40,18 @@ const videoTargetContext = videoTargetCanvas.getContext("2d");
 const videoResultContext = videoResultCanvas.getContext("2d");
 const videoPreviewCanvas = document.querySelector("#videoPreviewCanvas");
 const videoPreviewContext = videoPreviewCanvas.getContext("2d");
+const videoLoadPanel = document.querySelector("#videoLoadPanel");
+const videoLoadingText = document.querySelector("#videoLoadingText");
+const videoLoadingProgress = document.querySelector("#videoLoadingProgress");
+const videoFrameProgressCanvas = document.querySelector("#videoFrameProgressBar");
+const videoFrameProgressContext = videoFrameProgressCanvas.getContext("2d");
+const videoFrameProgressTrack = document.querySelector("#videoFrameProgressTrack");
+const videoPlaybackMarker = document.querySelector("#videoPlaybackMarker");
+const videoPlaybackSlider = document.querySelector("#videoPlaybackSlider");
+const videoProjectInput = document.querySelector("#videoProjectInput");
+const videoExportPanel = document.querySelector("#videoExportPanel");
+const videoExportText = document.querySelector("#videoExportText");
+const videoExportProgress = document.querySelector("#videoExportProgress");
 const resolutionSelect = document.querySelector("#resolutionSelect");
 const runButton = document.querySelector("#runButton");
 const resetButton = document.querySelector("#resetButton");
@@ -49,6 +67,7 @@ const decimateRange = document.querySelector("#decimateRange");
 const focusRange = document.querySelector("#focusRange");
 const selectionOverlay = document.querySelector("#selectionOverlay");
 const selectionBox = document.querySelector("#selectionBox");
+const imageSelectionOverlayContainer = selectionOverlay.parentElement;
 const toonText = document.querySelector("#toonText");
 const toonFileInput = document.querySelector("#toonFileInput");
 const autoModeButton = document.querySelector("#autoModeButton");
@@ -72,9 +91,13 @@ let videoFrames = [];
 let videoFrameIndex = 0;
 let videoFrameStartGeneration = 0;
 let videoMode = false;
+let videoSourceAvailable = false;
+let videoFps = 30;
 let videoAcceptedGenomes = [];
+let videoPlaybackIndex = 0;
 let videoPlayTimer = null;
 let videoPlaying = false;
+let videoExporting = false;
 let sampleTarget = true;
 let resolutionChanging = false;
 let cameraStream = null;
@@ -98,12 +121,18 @@ let autoFocusSnapshot = null;
 let decimationBusy = false;
 let decimationPreview = null;
 let resumeAfterDecimation = false;
+function hasSelectableFocusTarget() {
+  const videoWorkspaceVisible = !document.querySelector("#videoWorkspace").hidden;
+  return videoWorkspaceVisible
+    ? videoMode && videoSourceAvailable && videoFrames.length > 0
+    : targetLoaded;
+}
 const focusController = createFocusController({
   overlay: selectionOverlay,
   getSize: () => SIZE,
   getTargetContext: () => targetContext,
   getFocusStrength: () => Number(focusRange.value) / 100,
-  canSelect: () => targetLoaded && !decimationBusy && !decimationPreview,
+  canSelect: () => hasSelectableFocusTarget() && !decimationBusy && !decimationPreview,
   onChange: () => syncDecimationControls(),
   onControlsChange: () => syncFocusControls(),
   onNotice: (message) => setNotice(message)
@@ -127,6 +156,17 @@ const autoModeScheduler = createAutoModeScheduler({
 function setNotice(message, isError = false) {
   notice.textContent = message;
   notice.classList.toggle("error", isError);
+}
+
+function setVideoLoading(message, current, total) {
+  videoLoadPanel.hidden = false;
+  videoLoadingText.textContent = message;
+  if (Number.isFinite(total) && total > 0) {
+    videoLoadingProgress.max = total;
+    videoLoadingProgress.value = current || 0;
+  } else {
+    videoLoadingProgress.removeAttribute("value");
+  }
 }
 
 function setGpuState(state, label) {
@@ -155,8 +195,8 @@ function syncDecimationControls() {
   const operationLocked = decimationBusy || decimationPreview !== null || resolutionChanging;
   const locked = operationLocked || autoMode;
   const unavailable = !gpu?.ready || !Number.isFinite(bestError);
-  selectionOverlay.setAttribute("aria-disabled", String(!targetLoaded || locked));
-  for (const id of ["uploadButton", "sampleButton", "toonUploadButton", "toonImportButton", "imageInput", "videoInput", "toonFileInput", "toonText", "cameraButton", "captureButton"]) {
+  selectionOverlay.setAttribute("aria-disabled", String(!hasSelectableFocusTarget() || locked));
+  for (const id of ["uploadButton", "sampleButton", "toonUploadButton", "toonImportButton", "imageInput", "videoInput", "videoProjectInput", "toonFileInput", "toonText", "cameraButton", "captureButton"]) {
     const control = document.querySelector(`#${id}`);
     if (control) control.disabled = locked;
   }
@@ -184,14 +224,16 @@ function syncFocusControls(locked = decimationBusy || decimationPreview !== null
   const region = focusController.region;
   const remaining = focusController.generationsRemaining;
   document.querySelector("#clearFocusButton").disabled = !region || locked;
-  focusRange.disabled = !region || locked;
+  focusRange.disabled = !region || locked || !hasSelectableFocusTarget();
   document.querySelector("#focusHelp").textContent = region
     ? autoMode
       ? `Auto focus active (${remaining} generations remaining); it will return to global guidance automatically.`
-      : `Focus area active (${remaining} generations remaining). Drag on the target to replace it, or clear it to return to global guidance.`
+      : `Focus area active (${remaining} generations remaining). Drag on the ${videoMode ? "source frame" : "target image"} to replace it, or clear it to return to global guidance.`
     : autoMode
       ? `Auto mode starts brief focus passes at generation ${AUTO_FOCUS_FIRST_GENERATION}, then every ${AUTO_FOCUS_INTERVAL.toLocaleString()} generations, prioritizing detailed regions.`
-      : `Drag a rectangle on the target image to guide mutations toward that area. Focus expires after ${FOCUS_DURATION_GENERATIONS} generations.`;
+      : !hasSelectableFocusTarget()
+        ? "Load a target image or source video to select a focus area for guided mutations."
+        : `Drag a rectangle on the ${videoMode ? "source frame" : "target image"} to guide mutations toward that area. Focus expires after ${FOCUS_DURATION_GENERATIONS} generations.`;
   const visibleRegion = focusController.draftRegion || region;
   selectionBox.style.display = visibleRegion ? "block" : "none";
   if (visibleRegion) {
@@ -211,6 +253,7 @@ function makeSample() {
   targetBitmap?.close();
   targetBitmap = null;
   videoMode = false;
+  videoSourceAvailable = false;
   videoFrames = [];
   sampleTarget = true;
   makeSampleArtwork(targetContext, SIZE);
@@ -700,6 +743,7 @@ async function updatePreview() {
     document.querySelector("#progressFill").style.width = `${Math.max(1, Math.min(100, improvementPercent()))}%`;
     document.querySelector("#saveImageButton").disabled = false;
     document.querySelector("#saveDnaButton").disabled = false;
+    if (videoMode) document.querySelector("#videoAcceptNextButton").disabled = false;
   }
   document.querySelector("#generationStat").textContent = generation.toLocaleString();
   document.querySelector("#liveTriangleStat").textContent = count.toLocaleString();
@@ -1008,9 +1052,44 @@ function renderRawGenome(context, raw, count, width, height) {
 function drawPreviewGenome(index) {
   let acceptedIndex = index;
   while (acceptedIndex >= 0 && !videoAcceptedGenomes[acceptedIndex]) acceptedIndex -= 1;
-  if (acceptedIndex < 0) return;
+  if (acceptedIndex < 0) {
+    videoPreviewContext.fillStyle = "#fff";
+    videoPreviewContext.fillRect(0, 0, SIZE, SIZE);
+    return;
+  }
   const accepted = videoAcceptedGenomes[acceptedIndex];
   renderRawGenome(videoPreviewContext, accepted.genome, accepted.count, SIZE, SIZE);
+}
+
+function syncVideoPlaybackControls(acceptedCount) {
+  const controlsLocked = videoExporting || autoMode || decimationBusy || decimationPreview !== null || resolutionChanging;
+  const hasPreview = acceptedCount > 0 && !controlsLocked;
+  videoPlaybackIndex = videoFrames.length
+    ? Math.max(0, Math.min(videoPlaybackIndex, videoFrames.length - 1))
+    : 0;
+  videoPlaybackSlider.max = String(Math.max(1, videoFrames.length));
+  videoPlaybackSlider.value = String(videoFrames.length ? videoPlaybackIndex + 1 : 1);
+  videoPlaybackSlider.disabled = !hasPreview;
+  videoPlaybackSlider.setAttribute("aria-valuetext", videoFrames.length
+    ? `Frame ${videoPlaybackIndex + 1} of ${videoFrames.length}`
+    : "No video loaded");
+  videoPlaybackMarker.style.left = videoFrames.length
+    ? `${(videoPlaybackIndex + 0.5) / videoFrames.length * 100}%`
+    : "0%";
+  document.querySelector("#videoPlayButton").disabled = !hasPreview;
+  document.querySelector("#videoStopButton").disabled = !hasPreview;
+  document.querySelector("#videoPlaybackPreviousButton").disabled = !hasPreview || videoPlaybackIndex <= 0;
+  document.querySelector("#videoPlaybackNextButton").disabled = !hasPreview || videoPlaybackIndex >= videoFrames.length - 1;
+}
+
+function seekVideoPlaybackFrame(index) {
+  if (!videoFrames.length) return;
+  videoPlaybackIndex = Math.max(0, Math.min(Math.trunc(index), videoFrames.length - 1));
+  drawPreviewGenome(videoPlaybackIndex);
+  syncVideoPlaybackControls(videoAcceptedGenomes.filter(Boolean).length);
+  if (!videoPlaying) {
+    document.querySelector("#videoPreviewTag").textContent = `FRAME ${videoPlaybackIndex + 1} / ${videoFrames.length}`;
+  }
 }
 
 function syncVideoFrameUi() {
@@ -1026,15 +1105,54 @@ function syncVideoFrameUi() {
     frameSlider.max = String(Math.max(1, videoFrames.length));
     frameSlider.value = String(videoFrameIndex + 1);
   }
+  const acceptedCount = videoAcceptedGenomes.filter(Boolean).length;
+  const remainingCount = videoFrames.length - acceptedCount;
+  const controlsLocked = videoExporting || autoMode || decimationBusy || decimationPreview !== null || resolutionChanging;
   document.querySelector("#videoProgress").textContent = videoFrames.length
-    ? `${videoAcceptedGenomes.filter(Boolean).length} of ${videoFrames.length} frames accepted`
+    ? `${acceptedCount} of ${videoFrames.length} frames evolved · ${remainingCount} not yet evolved`
     : "No frames accepted.";
-  document.querySelector("#videoAcceptNextButton").disabled = !videoMode || !gpu?.ready || !Number.isFinite(bestError);
-  document.querySelector("#videoRunButton").disabled = !videoMode || !gpu?.ready;
-  document.querySelector("#videoPreviousButton").disabled = videoFrameIndex <= 0;
-  document.querySelector("#videoNextButton").disabled = !videoFrames.length || videoFrameIndex >= videoFrames.length - 1;
-  document.querySelector("#videoSaveButton").disabled = videoAcceptedGenomes.filter(Boolean).length === 0;
-  document.querySelector("#videoPlayButton").disabled = videoAcceptedGenomes.filter(Boolean).length === 0;
+  videoFrameProgressContext.clearRect(0, 0, videoFrameProgressCanvas.width, videoFrameProgressCanvas.height);
+  if (videoFrames.length) {
+    const segmentWidth = videoFrameProgressCanvas.width / videoFrames.length;
+    for (let index = 0; index < videoFrames.length; index += 1) {
+      videoFrameProgressContext.fillStyle = videoAcceptedGenomes[index] ? "#d7fb73" : "#34382f";
+      videoFrameProgressContext.fillRect(
+        Math.floor(index * segmentWidth),
+        0,
+        Math.max(1, Math.ceil((index + 1) * segmentWidth) - Math.floor(index * segmentWidth)),
+        videoFrameProgressCanvas.height
+      );
+    }
+    const currentX = Math.floor(videoFrameIndex * segmentWidth);
+    videoFrameProgressContext.fillStyle = "#ed9c6a";
+    videoFrameProgressContext.fillRect(
+      currentX,
+      0,
+      Math.max(1, Math.ceil((videoFrameIndex + 1) * segmentWidth) - currentX),
+      videoFrameProgressCanvas.height
+    );
+    videoFrameProgressCanvas.setAttribute(
+      "aria-label",
+      `${acceptedCount} of ${videoFrames.length} frames evolved, ${remainingCount} not yet evolved. Current frame ${videoFrameIndex + 1}.`
+    );
+  } else {
+    videoFrameProgressCanvas.setAttribute("aria-label", "No video frames loaded.");
+  }
+  syncVideoPlaybackControls(acceptedCount);
+  document.querySelector("#videoExportButton").disabled = acceptedCount === 0 || controlsLocked;
+  document.querySelector("#videoUploadButton").disabled = controlsLocked;
+  document.querySelector("#videoLoadProjectButton").disabled = controlsLocked;
+  videoInput.disabled = controlsLocked;
+  videoProjectInput.disabled = controlsLocked;
+  document.querySelector("#videoFrameSearch").disabled = controlsLocked;
+  document.querySelector("#videoFrameSearchButton").disabled = controlsLocked;
+  document.querySelector("#videoFrameSlider").disabled = controlsLocked || !videoFrames.length;
+  document.querySelector("#videoSaveButton").disabled = acceptedCount === 0 || controlsLocked;
+  document.querySelector("#videoSaveToonButton").disabled = acceptedCount === 0 || controlsLocked;
+  document.querySelector("#videoRunButton").disabled = !videoMode || !videoSourceAvailable || !gpu?.ready || controlsLocked;
+  document.querySelector("#videoAcceptNextButton").disabled = !videoMode || !videoSourceAvailable || !gpu?.ready || !Number.isFinite(bestError) || controlsLocked;
+  document.querySelector("#videoPreviousButton").disabled = videoFrameIndex <= 0 || controlsLocked;
+  document.querySelector("#videoNextButton").disabled = !videoFrames.length || videoFrameIndex >= videoFrames.length - 1 || controlsLocked;
 }
 
 async function showVideoFrame(index) {
@@ -1042,14 +1160,33 @@ async function showVideoFrame(index) {
   setRunning(false);
   await waitForEvolutionToStop();
   videoFrameIndex = index;
-  targetContext.putImageData(videoFrames[index], 0, 0);
-  videoTargetCanvas.width = SIZE;
-  videoTargetCanvas.height = SIZE;
-  videoTargetContext.putImageData(videoFrames[index], 0, 0);
   pendingGenome = videoAcceptedGenomes[index]?.genome?.slice()
     || videoAcceptedGenomes.slice(0, index).reverse().find(Boolean)?.genome?.slice()
     || null;
   if (pendingGenome) triangleRange.value = String(videoAcceptedGenomes[index]?.count || pendingGenome.length / SHAPE_FLOATS);
+  if (!videoSourceAvailable) {
+    videoTargetCanvas.width = SIZE;
+    videoTargetCanvas.height = SIZE;
+    videoTargetContext.clearRect(0, 0, SIZE, SIZE);
+    if (pendingGenome) renderRawGenome(
+      videoResultContext,
+      pendingGenome,
+      videoAcceptedGenomes[index]?.count || pendingGenome.length / SHAPE_FLOATS,
+      SIZE,
+      SIZE
+    );
+    else {
+      videoResultContext.fillStyle = "#fff";
+      videoResultContext.fillRect(0, 0, SIZE, SIZE);
+    }
+    drawPreviewGenome(index);
+    syncVideoFrameUi();
+    return;
+  }
+  targetContext.putImageData(videoFrames[index], 0, 0);
+  videoTargetCanvas.width = SIZE;
+  videoTargetCanvas.height = SIZE;
+  videoTargetContext.putImageData(videoFrames[index], 0, 0);
   await targetReady();
   if (pendingGenome) renderRawGenome(
     videoResultContext,
@@ -1067,7 +1204,7 @@ async function showVideoFrame(index) {
 }
 
 async function acceptVideoFrameAndNext() {
-  if (!videoMode || !gpu?.ready || !Number.isFinite(bestError)) {
+  if (!videoMode || !videoSourceAvailable || !gpu?.ready || !Number.isFinite(bestError)) {
     setNotice("Wait for a valid evolved frame before accepting it.", true);
     return;
   }
@@ -1093,62 +1230,226 @@ function stopVideoPreview() {
     videoPlayTimer = null;
   }
   videoPlaying = false;
+  seekVideoPlaybackFrame(0);
   document.querySelector("#videoPreviewTag").textContent = "STOPPED";
+  document.querySelector("#videoPlayButton").textContent = "Play preview";
+}
+
+function pauseVideoPreview() {
+  if (videoPlayTimer !== null) {
+    clearInterval(videoPlayTimer);
+    videoPlayTimer = null;
+  }
+  videoPlaying = false;
+  document.querySelector("#videoPreviewTag").textContent = "PAUSED";
   document.querySelector("#videoPlayButton").textContent = "Play preview";
 }
 
 function playVideoPreview() {
   if (videoPlaying) {
-    stopVideoPreview();
+    pauseVideoPreview();
     return;
   }
   const acceptedCount = videoAcceptedGenomes.filter(Boolean).length;
   if (!acceptedCount) return;
-  let previewIndex = 0;
+  if (videoPlaybackIndex >= videoFrames.length - 1) seekVideoPlaybackFrame(0);
   videoPlaying = true;
   document.querySelector("#videoPreviewTag").textContent = "PLAYING";
-  document.querySelector("#videoPlayButton").textContent = "Stop preview";
+  document.querySelector("#videoPlayButton").textContent = "Pause preview";
   videoPlayTimer = setInterval(() => {
-    drawPreviewGenome(previewIndex);
-    previewIndex += 1;
-    if (previewIndex >= videoFrames.length) previewIndex = 0;
-  }, 1000 / 30);
+    seekVideoPlaybackFrame((videoPlaybackIndex + 1) % videoFrames.length);
+  }, 1000 / videoFps);
 }
 
 function saveVideoProject() {
-  if (!videoAcceptedGenomes.filter(Boolean).length) return;
-  const compactFrames = videoAcceptedGenomes.map((accepted, index) => {
-    if (!accepted) return { timestamp: index / 30, genome: null };
-    const values = [];
-    const colorOffset = MAX_VERTICES * 2;
-    for (let shapeIndex = 0; shapeIndex < accepted.count; shapeIndex += 1) {
-      const offset = shapeIndex * SHAPE_FLOATS;
-      const vertexCount = accepted.genome[offset + colorOffset + 4];
-      const shape = [];
-      for (let color = 0; color < 4; color += 1) {
-        shape.push(Number(accepted.genome[offset + colorOffset + color].toFixed(6)));
+  try {
+    const project = encodeVideoProject(videoAcceptedGenomes, {
+      fps: videoFps,
+      size: SIZE,
+      name: selectedImageName
+    });
+    const projectBlob = new Blob([JSON.stringify(project)], { type: "application/json;charset=utf-8" });
+    if (projectBlob.size > 50 * 1024 * 1024) throw new Error("The compressed project exceeds the 50 MB limit.");
+    downloadBlob(
+      projectBlob,
+      `${safeFilename(selectedImageName)}-animation.json`
+    );
+    setNotice("Saved the JSON video project. Load project can reopen it for preview and export.");
+  } catch (error) {
+    console.error(error);
+    setNotice(`Could not save the video project: ${error instanceof Error ? error.message : String(error)}`, true);
+  }
+}
+
+function saveVideoProjectToon() {
+  try {
+    const project = encodeVideoProject(videoAcceptedGenomes, {
+      fps: videoFps,
+      size: SIZE,
+      name: selectedImageName
+    });
+    const projectBlob = new Blob([serializeVideoProjectToon(project)], { type: "text/plain;charset=utf-8" });
+    if (projectBlob.size > 50 * 1024 * 1024) throw new Error("The TOON project exceeds the 50 MB limit.");
+    downloadBlob(projectBlob, `${safeFilename(selectedImageName)}-animation.toon`);
+    setNotice("Saved the video project as TOON. Load project can reopen it for preview and export.");
+  } catch (error) {
+    console.error(error);
+    setNotice(`Could not save the TOON video project: ${error instanceof Error ? error.message : String(error)}`, true);
+  }
+}
+
+async function loadVideoProject(file) {
+  if (!file) return;
+  if (autoMode) {
+    setNotice("Stop Auto mode before loading a video project.", true);
+    videoProjectInput.value = "";
+    return;
+  }
+  try {
+    if (file.size > 50 * 1024 * 1024) throw new Error("The project file exceeds the 50 MB limit.");
+    const contents = await file.text();
+    const serializedProject = /\.toon$/i.test(file.name)
+      ? parseVideoProjectToon(contents)
+      : JSON.parse(contents);
+    const project = decodeVideoProject(serializedProject);
+    stopVideoPreview();
+    setRunning(false);
+    await waitForEvolutionToStop();
+    const emptyFrame = new ImageData(SIZE, SIZE);
+    videoFrames = Array(project.frames.length).fill(emptyFrame);
+    videoAcceptedGenomes = project.frames;
+    videoFrameIndex = 0;
+    videoPlaybackIndex = 0;
+    videoFps = project.fps;
+    videoMode = true;
+    videoSourceAvailable = false;
+    focusController.reset();
+    selectedImageName = safeFilename(project.name || file.name.replace(/\.(?:json|toon)$/i, ""));
+    videoTargetCanvas.width = SIZE;
+    videoTargetCanvas.height = SIZE;
+    videoTargetContext.clearRect(0, 0, SIZE, SIZE);
+    videoPreviewCanvas.width = SIZE;
+    videoPreviewCanvas.height = SIZE;
+    videoResultCanvas.width = SIZE;
+    videoResultCanvas.height = SIZE;
+    videoResultContext.fillStyle = "#fff";
+    videoResultContext.fillRect(0, 0, SIZE, SIZE);
+    setWorkspaceMode("video");
+    await showVideoFrame(0);
+    const acceptedCount = videoAcceptedGenomes.filter(Boolean).length;
+    const message = `Loaded project with ${acceptedCount} evolved frames. This project contains genomes only, not the source video; preview and WebM export are available.`;
+    document.querySelector("#videoStatus").textContent = message;
+    setNotice(message);
+  } catch (error) {
+    console.error(error);
+    setNotice(`Could not load the video project: ${error instanceof Error ? error.message : String(error)}`, true);
+  } finally {
+    videoProjectInput.value = "";
+  }
+}
+
+async function downloadVideoFile() {
+  const acceptedCount = videoAcceptedGenomes.filter(Boolean).length;
+  const frameIndices = Array.from({ length: videoFrames.length }, (_, index) => index);
+  if (!acceptedCount || !frameIndices.length) return;
+  if (typeof MediaRecorder === "undefined" || typeof videoPreviewCanvas.captureStream !== "function") {
+    setNotice("Video export is not supported by this browser. Use a recent Chrome or Edge.", true);
+    return;
+  }
+  const mimeType = typeof MediaRecorder.isTypeSupported === "function"
+    ? ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"]
+      .find((type) => MediaRecorder.isTypeSupported(type))
+    : "video/webm";
+  if (!mimeType) {
+    setNotice("This browser does not support a compatible WebM video encoder.", true);
+    return;
+  }
+
+  const previousPlaybackIndex = videoPlaybackIndex;
+  const resumePlayback = videoPlaying;
+  if (videoPlaying) pauseVideoPreview();
+  let stream;
+  let recorder;
+  videoExporting = true;
+  videoExportPanel.hidden = false;
+  videoExportProgress.max = frameIndices.length;
+  videoExportProgress.value = 0;
+  videoExportText.textContent = `Rendering ${frameIndices.length} preview frames…`;
+  syncVideoFrameUi();
+  try {
+    stream = videoPreviewCanvas.captureStream(videoFps);
+    recorder = new MediaRecorder(stream, { mimeType });
+    const chunks = [];
+    const blob = await new Promise((resolve, reject) => {
+      let recordingError = null;
+      recorder.addEventListener("dataavailable", (event) => {
+        if (event.data.size) chunks.push(event.data);
+      });
+      recorder.addEventListener("error", (event) => {
+        recordingError = event.error instanceof Error ? event.error : new Error("The browser could not encode the video.");
+        if (recorder.state !== "inactive") {
+          try {
+            recorder.stop();
+          } catch (error) {
+            recordingError = error;
+          }
+        }
+      }, { once: true });
+      recorder.addEventListener("stop", () => {
+        if (recordingError) {
+          reject(recordingError);
+          return;
+        }
+        resolve(new Blob(chunks, { type: recorder.mimeType || mimeType }));
+      }, { once: true });
+      recorder.start();
+      const renderFrames = async () => {
+        try {
+          for (let index = 0; index < frameIndices.length; index += 1) {
+            const frameIndex = frameIndices[index];
+            videoPlaybackIndex = frameIndex;
+            drawPreviewGenome(frameIndex);
+            syncVideoPlaybackControls(acceptedCount);
+            videoExportProgress.value = index + 1;
+            videoExportText.textContent = `Rendering frame ${index + 1} of ${frameIndices.length}…`;
+            await new Promise((resolveFrame) => setTimeout(resolveFrame, 1000 / videoFps));
+          }
+        } catch (error) {
+          recordingError = error;
+        }
+        if (recorder.state !== "inactive") {
+          try {
+            recorder.stop();
+          } catch (error) {
+            reject(error);
+          }
+        } else if (recordingError) reject(recordingError);
+      };
+      renderFrames().catch(reject);
+    });
+    if (!blob.size) throw new Error("The browser produced an empty video file.");
+    downloadBlob(blob, `${safeFilename(selectedImageName)}-evolved.webm`);
+    setNotice(`Downloaded a silent WebM preview with ${frameIndices.length} frames; ${acceptedCount} evolved.`);
+  } catch (error) {
+    console.error(error);
+    setNotice(`Could not export the video: ${error instanceof Error ? error.message : String(error)}`, true);
+  } finally {
+    if (recorder && recorder.state !== "inactive") {
+      try {
+        recorder.stop();
+      } catch (error) {
+        console.error(error);
+        setNotice(`Could not stop the video recorder: ${error instanceof Error ? error.message : String(error)}`, true);
       }
-      for (let vertex = 0; vertex < vertexCount; vertex += 1) {
-        shape.push(
-          Number(accepted.genome[offset + vertex * 2].toFixed(6)),
-          Number(accepted.genome[offset + vertex * 2 + 1].toFixed(6))
-        );
-      }
-      values.push(shape);
     }
-    return { timestamp: index / 30, count: accepted.count, genome: values };
-  });
-  const project = {
-    format: "form-signal-video",
-    version: 1,
-    fps: 30,
-    size: SIZE,
-    frames: compactFrames
-  };
-  downloadBlob(
-    new Blob([JSON.stringify(project, null, 2)], { type: "application/json;charset=utf-8" }),
-    `${safeFilename(selectedImageName)}-animation.json`
-  );
+    stream?.getTracks().forEach((track) => track.stop());
+    videoExporting = false;
+    videoExportPanel.hidden = true;
+    videoPlaybackIndex = previousPlaybackIndex;
+    seekVideoPlaybackFrame(previousPlaybackIndex);
+    syncVideoFrameUi();
+    if (resumePlayback) playVideoPreview();
+  }
 }
 
 async function evolve() {
@@ -1521,29 +1822,51 @@ bindApplicationEvents({
       setNotice("Choose a supported video file.", true);
       return;
     }
+    setWorkspaceMode("video");
+    stopVideoPreview();
     setRunning(false);
     videoMode = false;
-    await loadTargetVideo(file, {
-      context: targetContext,
-      size: SIZE,
-      setImageName: (name) => { selectedImageName = name; },
-      setVideoFrames: (frames) => {
-        videoFrames = frames;
-        videoFrameIndex = 0;
-        videoFrameStartGeneration = 0;
-      },
-      stopCamera,
-      targetReady,
-      setNotice,
-      reportError
-    });
-    if (videoFrames.length > 0) {
-      videoMode = true;
-      videoAcceptedGenomes = [];
-      setWorkspaceMode("video");
-      await showVideoFrame(0);
-      syncVideoFrameUi();
-      setNotice(`Video loaded: ${videoFrames.length} frames at an approximate 30 fps. Evolve frame 1, then accept it to continue.`);
+    videoSourceAvailable = false;
+    videoFps = 30;
+    videoFrames = [];
+    videoAcceptedGenomes = [];
+    videoFrameIndex = 0;
+    videoPlaybackIndex = 0;
+    focusController.reset();
+    videoPreviewContext.clearRect(0, 0, SIZE, SIZE);
+    syncDecimationControls();
+    syncVideoFrameUi();
+    document.querySelector("#videoStatus").textContent = `Loading ${file.name}…`;
+    setVideoLoading("Reading video metadata…");
+    try {
+      await loadTargetVideo(file, {
+        context: targetContext,
+        size: SIZE,
+        setImageName: (name) => { selectedImageName = name; },
+        setVideoFrames: (frames) => {
+          videoFrames = frames;
+          videoFrameIndex = 0;
+          videoFrameStartGeneration = 0;
+        },
+        onProgress: (message, current, total) => setVideoLoading(message, current, total),
+        stopCamera,
+        targetReady,
+        setNotice,
+        reportError: (error) => {
+          document.querySelector("#videoStatus").textContent = `Video loading failed: ${error instanceof Error ? error.message : String(error)}`;
+          reportError(error);
+        }
+      });
+      if (videoFrames.length > 0) {
+        videoMode = true;
+        videoSourceAvailable = true;
+        await showVideoFrame(0);
+        syncVideoFrameUi();
+        document.querySelector("#videoStatus").textContent = `Video loaded: ${videoFrames.length} frames at an approximate 30 fps. Evolve frame 1, then accept it to continue.`;
+        setNotice(`Video loaded: ${videoFrames.length} frames at an approximate 30 fps. Evolve frame 1, then accept it to continue.`);
+      }
+    } finally {
+      videoLoadPanel.hidden = true;
     }
   },
   makeSample,
@@ -1610,6 +1933,16 @@ bindApplicationEvents({
 
 function setWorkspaceMode(mode) {
   const video = mode === "video";
+  if (!video && videoPlaying) pauseVideoPreview();
+  const controlPanel = document.querySelector(".control-panel");
+  const focusPanel = document.querySelector(".focus-panel");
+  const videoControls = document.querySelector("#videoControls");
+  if (video) videoTargetCanvas.parentElement.append(selectionOverlay);
+  else imageSelectionOverlayContainer.append(selectionOverlay);
+  if (video) videoControls.append(controlPanel, focusPanel);
+  else document.querySelector("#imageWorkspace").append(controlPanel, focusPanel);
+  videoControls.hidden = !video;
+  document.querySelector(".shell").classList.toggle("video-mode", video);
   document.querySelector("#imageWorkspace").hidden = video;
   document.querySelector("#videoWorkspace").hidden = !video;
   document.querySelector(".intro").hidden = video;
@@ -1618,6 +1951,7 @@ function setWorkspaceMode(mode) {
   document.querySelector("#videoModeTab").classList.toggle("active", video);
   document.querySelector("#imageModeTab").setAttribute("aria-selected", String(!video));
   document.querySelector("#videoModeTab").setAttribute("aria-selected", String(video));
+  syncDecimationControls();
 }
 
 document.querySelector("#imageModeTab").addEventListener("click", () => {
@@ -1627,6 +1961,8 @@ document.querySelector("#videoModeTab").addEventListener("click", () => {
   setWorkspaceMode("video");
 });
 document.querySelector("#videoUploadButton").addEventListener("click", () => videoInput.click());
+document.querySelector("#videoLoadProjectButton").addEventListener("click", () => videoProjectInput.click());
+videoProjectInput.addEventListener("change", (event) => loadVideoProject(event.target.files[0]));
 document.querySelector("#videoRunButton").addEventListener("click", () => {
   if (gpu?.ready && videoMode) setRunning(!running);
 });
@@ -1645,7 +1981,7 @@ function parseVideoFrameQuery(query) {
   const timestamp = value.match(/^(\d+):([0-5]?\d)(?:[.:](\d{1,3}))?$/);
   if (timestamp) {
     const seconds = Number(timestamp[1]) * 60 + Number(timestamp[2]) + (timestamp[3] ? Number(`0.${timestamp[3]}`) : 0);
-    return Math.max(0, Math.min(videoFrames.length - 1, Math.floor(seconds * 30)));
+    return Math.max(0, Math.min(videoFrames.length - 1, Math.floor(seconds * videoFps)));
   }
   return null;
 }
@@ -1665,7 +2001,34 @@ document.querySelector("#videoFrameSlider").addEventListener("change", (event) =
   showVideoFrame(Number(event.target.value) - 1).catch(reportError);
 });
 document.querySelector("#videoPlayButton").addEventListener("click", playVideoPreview);
+document.querySelector("#videoStopButton").addEventListener("click", stopVideoPreview);
+document.querySelector("#videoPlaybackPreviousButton").addEventListener("click", () => {
+  if (videoPlaying) pauseVideoPreview();
+  seekVideoPlaybackFrame(videoPlaybackIndex - 1);
+});
+document.querySelector("#videoPlaybackNextButton").addEventListener("click", () => {
+  if (videoPlaying) pauseVideoPreview();
+  seekVideoPlaybackFrame(videoPlaybackIndex + 1);
+});
+videoPlaybackSlider.addEventListener("input", (event) => {
+  seekVideoPlaybackFrame(Number(event.target.value) - 1);
+});
+function seekVideoPlaybackFromPointer(event) {
+  if (!videoFrames.length || !videoAcceptedGenomes.some(Boolean)) return;
+  const bounds = videoFrameProgressTrack.getBoundingClientRect();
+  const position = Math.max(0, Math.min(1, (event.clientX - bounds.left) / bounds.width));
+  seekVideoPlaybackFrame(Math.round(position * (videoFrames.length - 1)));
+}
+videoFrameProgressTrack.addEventListener("pointerdown", (event) => {
+  seekVideoPlaybackFromPointer(event);
+  videoFrameProgressTrack.setPointerCapture(event.pointerId);
+});
+videoFrameProgressTrack.addEventListener("pointermove", (event) => {
+  if (videoFrameProgressTrack.hasPointerCapture(event.pointerId)) seekVideoPlaybackFromPointer(event);
+});
 document.querySelector("#videoSaveButton").addEventListener("click", saveVideoProject);
+document.querySelector("#videoSaveToonButton").addEventListener("click", saveVideoProjectToon);
+document.querySelector("#videoExportButton").addEventListener("click", () => downloadVideoFile());
 
 updateControlLabels();
 if (navigator.gpu) {

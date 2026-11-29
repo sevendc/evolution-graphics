@@ -80,6 +80,7 @@ export async function loadVideoFile(file, {
   size,
   setImageName,
   setVideoFrames,
+  onProgress,
   stopCamera,
   targetReady,
   setNotice,
@@ -100,6 +101,7 @@ export async function loadVideoFile(file, {
   frameCanvas.height = size;
   const frameContext = frameCanvas.getContext("2d", { willReadFrequently: true });
   try {
+    onProgress?.("Reading video metadata…");
     await new Promise((resolve, reject) => {
       video.addEventListener("loadedmetadata", resolve, { once: true });
       video.addEventListener("error", () => reject(new Error("The selected video could not be decoded.")), { once: true });
@@ -111,6 +113,7 @@ export async function loadVideoFile(file, {
     const fps = 30;
     const duration = video.duration;
     const frameCount = Math.ceil(duration * fps);
+    onProgress?.("Preparing video frames…", 0, frameCount);
     for (let index = 0; index < frameCount; index += 1) {
       const time = Math.min(index / fps, duration);
       await new Promise((resolve, reject) => {
@@ -125,7 +128,7 @@ export async function loadVideoFile(file, {
       });
       drawSourceCover(video, frameContext, size);
       frames.push(frameContext.getImageData(0, 0, size, size));
-      setNotice(`Sampled ${index + 1} of ${frameCount} video frames.`);
+      onProgress?.(`Sampling frame ${index + 1} of ${frameCount}…`, index + 1, frameCount);
     }
     context.putImageData(frames[0], 0, 0);
     setVideoFrames(frames);
